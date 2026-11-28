@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>粒子圣诞树 · Particle Christmas Tree</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 34px 18px 46px;
+    background: radial-gradient(circle at 50% 0%, #231018 0%, #0b0408 55%, #050002 100%);
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: #ffd9e6;
+  }
+  h1 { font-size: 20px; letter-spacing: 2px; text-align: center; margin: 0 0 8px; font-weight: 500; }
+  p.sub { text-align: center; font-size: 12px; color: #c69aa9; margin: 0 0 30px; letter-spacing: 1px; }
+  a.card {
+    display: block; text-decoration: none; color: inherit;
+    background: rgba(255, 182, 193, .06);
+    border: 1px solid rgba(255, 182, 193, .28);
+    border-radius: 16px; padding: 18px 18px 16px; margin-bottom: 14px;
+    transition: background .2s;
+  }
+  a.card:hover { background: rgba(255, 105, 180, .14); }
+  a.card:active { background: rgba(255, 105, 180, .22); }
+  .name { font-size: 17px; color: #fff; margin-bottom: 6px; }
+  .tag { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 10px;
+         border: 1px solid rgba(230, 194, 136, .6); color: #e6c288; margin-left: 8px; vertical-align: 2px; }
+  .meta { font-size: 12px; line-height: 1.75; color: #c69aa9; }
+  .note { font-size: 12px; color: #9d7c8a; line-height: 1.8; margin-top: 26px; border-top: 1px dashed rgba(255,182,193,.18); padding-top: 16px; }
+  code { font-size: 11px; color: #e6c288; }
+</style>
+</head>
+<body>
+  <h1>MERRY CHRISTMAS</h1>
+  <p class="sub">a tree made of light</p>
+
+  <a class="card" href="refined-tree/mobile.html">
+    <div class="name">触屏版<span class="tag">手机优先</span></div>
+    <div class="meta">细密发光粒子 · 粉金配色 · 螺旋光带 · Bloom<br>单指拖动旋转、双指缩放；可开摄像头手势</div>
+  </a>
+
+  <a class="card" href="refined-tree/index.html">
+    <div class="name">手势版<span class="tag">电脑优先</span></div>
+    <div class="meta">3.2 万粒子 · 握拳收拢 / 张手散开 / 手掌左右带动旋转<br>点「开启手势」并允许摄像头；键盘 S 也能模拟</div>
+  </a>
+
+  <div class="note">
+    摄像头手势只在 <b>HTTPS</b> 页面可用；本页已托管在 GitHub Pages，是 https，可以直接授权。<br>
+    首次打开会下载手势模型（约 8MB），之后走浏览器缓存。<br>
+    源码：<code>github.com/19842803009-glitch/christmas-tree</code>
+  </div>
+</body>
+</html>
