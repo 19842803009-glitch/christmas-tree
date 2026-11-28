@@ -48,7 +48,7 @@
 
 <header>
   <h1>Merry Christmas</h1>
-  <div class="sub">a tree made of light</div>
+  <div class="sub">触屏版</div>
 </header>
 
 <div id="camPreview"><video id="cam" autoplay muted playsinline></video></div>
@@ -426,6 +426,28 @@ let handSpin = 0;
 
 function setStatus(html) { statusEl.innerHTML = html; }
 
+// 带进度的二进制下载：MediaPipe 自己 fetch 模型不给进度条，这里先拉成 Uint8Array 再交给它
+async function fetchWithProgress(url, onProgress) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error('模型下载失败 HTTP ' + resp.status);
+  const total = Number(resp.headers.get('content-length')) || 0;
+  if (!resp.body) return new Uint8Array(await resp.arrayBuffer());
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    if (onProgress) onProgress(received, total);
+  }
+  const out = new Uint8Array(received);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
+}
+
 async function enableGesture() {
   if (gestureOn) return;
   // 非安全上下文（手机走 http://局域网IP）浏览器会直接屏蔽摄像头
@@ -446,16 +468,40 @@ async function enableGesture() {
     await video.play();
     camPreview.classList.add('show');
 
-    setStatus('加载手势模型（首次较慢，约 1–2 分钟）…');
+    setStatus('下载手势模型…');
+    gestureBtn.textContent = '下载模型…';
+    // 自己拉取模型，能看到真实进度（MediaPipe 内部 fetch 不给进度）
+    const modelBytes = await fetchWithProgress('../vendor/mediapipe/hand_landmarker.task', (got, total) => {
+      const mb = (got / 1048576).toFixed(1);
+      if (total) {
+        const pct = Math.min(99, Math.round(got / total * 100));
+        setStatus(`下载手势模型 ${pct}%`);
+        gestureBtn.textContent = `下载 ${pct}%`;
+      } else {
+        setStatus(`下载手势模型 ${mb}MB`);
+        gestureBtn.textContent = `下载 ${mb}MB`;
+      }
+    });
+
+    setStatus('初始化识别器…');
+    gestureBtn.textContent = '初始化…';
     const mp = await import('@mediapipe/tasks-vision');
     const fileset = await mp.FilesetResolver.forVisionTasks('../vendor/mediapipe/wasm');
-    handLandmarker = await mp.HandLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: '../vendor/mediapipe/hand_landmarker.task', delegate: 'GPU' },
+
+    const opts = (delegate) => ({
+      baseOptions: { modelAssetBuffer: modelBytes, delegate },
       runningMode: 'VIDEO',
       numHands: 1,
       minHandDetectionConfidence: 0.5,
       minTrackingConfidence: 0.5,
     });
+    try {
+      handLandmarker = await mp.HandLandmarker.createFromOptions(fileset, opts('GPU'));
+    } catch (gpuErr) {
+      console.warn('[gesture] GPU 失败，改用 CPU:', gpuErr);
+      setStatus('GPU 不可用，改用 CPU 识别…');
+      handLandmarker = await mp.HandLandmarker.createFromOptions(fileset, opts('CPU'));
+    }
 
     gestureOn = true;
     gestureBtn.disabled = false;
@@ -465,8 +511,12 @@ async function enableGesture() {
     hintEl.textContent = '握拳 = 收拢成树 · 张开手掌 = 粒子散开';
   } catch (err) {
     gestureBtn.disabled = false;
-    gestureBtn.textContent = '手势不可用';
-    setStatus('摄像头 / 模型不可用，已切纯自动');
+    gestureBtn.textContent = '重试手势';
+    const msg = err && err.name === 'NotAllowedError' ? '摄像头被拒绝，点右上角摄像头图标允许后重试'
+      : err && err.name === 'NotFoundError' ? '没找到摄像头设备'
+      : '加载失败：' + (err && err.message ? err.message : err);
+    setStatus('手势不可用 · ' + msg);
+    hintEl.textContent = msg + '；也可继续用拖拽 / 缩放';
     console.warn('[gesture] failed:', err);
     try {
       if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
@@ -481,18 +531,16 @@ function dist3(a, b) {
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-function classifyHand(lm) {
+// 数几根手指伸直（食指/中指/无名指/小指），返回 0~4
+// 用"指尖到腕距离 > 该指 PIP 到腕距离 × 1.15"判定，比要求整只手全开宽容得多
+function handExt(lm) {
   const wrist = lm[0];
-  const fingers = [
-    [4, 2], [8, 6], [12, 10], [16, 14], [20, 18],
-  ];
-  let extended = 0;
-  for (const [tip, pip] of fingers) {
-    if (dist3(lm[tip], wrist) > dist3(lm[pip], wrist) * 1.18) extended++;
+  const pairs = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  let ext = 0;
+  for (const [tip, pip] of pairs) {
+    if (dist3(lm[tip], wrist) > dist3(lm[pip], wrist) * 1.15) ext++;
   }
-  if (extended >= 4) return 'palm';
-  if (extended <= 1) return 'fist';
-  return 'mid';
+  return ext;
 }
 
 /* ===================== 主循环 ===================== */
@@ -542,12 +590,14 @@ function animate() {
     try { res = handLandmarker.detectForVideo(video, performance.now()); } catch (_) {}
     if (res && res.landmarks && res.landmarks.length) {
       const lm = res.landmarks[0];
-      const g = classifyHand(lm);
-      if (g !== gestureName) {
-        gestureName = g;
-        if (g === 'fist') { state.targetScatter = 0; setStatus('手势 <b>握拳</b> · 收拢'); }
-        else if (g === 'palm') { state.targetScatter = 1; setStatus('手势 <b>张开</b> · 散开'); }
-        else setStatus('手势 <b>识别中</b>');
+      const ext = handExt(lm);
+      // 连续映射：0 根伸直=收拢，4 根=完全散开，中间平滑过渡
+      state.targetScatter = ext === 0 ? 0 : ext === 4 ? 1 : (ext / 4) * 0.85;
+      const word = state.targetScatter < 0.25 ? '收拢' : state.targetScatter > 0.75 ? '散开' : '过渡';
+      const key = ext + '|' + word;
+      if (key !== gestureName) {
+        gestureName = key;
+        setStatus(`手势 <b>${ext}/4 指</b> · ${word}`);
       }
       // 手掌横向位置带动一点旋转
       const cx = lm[9].x;
