@@ -625,6 +625,7 @@ const canvas = renderer.domElement;
 canvas.style.touchAction = 'none';
 const pointers = new Map();
 let pinchStart = 0;
+let pinchBaseZoom = 1.2;
 let pinching = false;
 let tapStart = 0, tapX = 0, tapY = 0, tapMoved = 0, lastPinchEnd = -9999;
 
@@ -644,7 +645,10 @@ canvas.addEventListener('pointerdown', (e) => {
   } else if (pointers.size === 2) {
     state.dragging = false;
     pinching = true;
+    // 两指一落下就把正对镜头的照片拉到跟前，然后由两指间距直接控制大小
+    if (focusIdx < 0) setFocus(frontPhotoIndex());
     pinchStart = pinchDistance();
+    pinchBaseZoom = photoZoom;
   }
 });
 
@@ -654,14 +658,9 @@ canvas.addEventListener('pointermove', (e) => {
 
   if (pinching && pointers.size >= 2) {
     const d = pinchDistance();
-    if (pinchStart > 0 && d > 0) {
-      const ratio = d / pinchStart;
-      if (ratio > 1.035 && focusIdx < 0) setFocus(frontPhotoIndex());
-      if (focusIdx >= 0) {
-        photoZoom = THREE.MathUtils.clamp(photoZoom * Math.pow(ratio, 2.0), 1.05, 3.6);
-        if (ratio < 0.92 && photoZoom < 1.15) setFocus(-1);
-      }
-      pinchStart = d; // 连续缩放：每次都拿当前距离当基准
+    if (pinchStart > 0 && d > 0 && focusIdx >= 0) {
+      // 间距相对初始间距的倍数 → 直接映射成照片大小，张开变大、捏合变小
+      photoZoom = THREE.MathUtils.clamp(pinchBaseZoom * Math.pow(d / pinchStart, 1.35), 1.05, 4.2);
     }
     return;
   }
@@ -679,7 +678,10 @@ function endPointer(e) {
   pointers.delete(e.pointerId);
   try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
   if (pointers.size < 2) {
-    if (pinching) lastPinchEnd = performance.now();
+    if (pinching) {
+      lastPinchEnd = performance.now();
+      if (focusIdx >= 0 && photoZoom <= 1.12) setFocus(-1);
+    }
     pinching = false;
   }
   if (pointers.size === 0) {
@@ -704,7 +706,7 @@ canvas.addEventListener('wheel', (e) => {
   // 触控板"双指捏合"在浏览器里是带 ctrlKey 的 wheel 事件，按放大照片处理
   if (e.ctrlKey && focusIdx < 0) setFocus(frontPhotoIndex());
   if (focusIdx >= 0) {
-    photoZoom = THREE.MathUtils.clamp(photoZoom - e.deltaY * 0.0022, 1.05, 3.6);
+    photoZoom = THREE.MathUtils.clamp(photoZoom - e.deltaY * 0.0022, 1.05, 4.2);
     if (photoZoom < 1.1 && !e.ctrlKey) setFocus(-1);
   } else {
     state.dist = THREE.MathUtils.clamp(state.dist + e.deltaY * 0.0035, 4.2, 12);
@@ -735,6 +737,7 @@ let lastCxT = 0;
 let lastWaveDir = 0;
 let lastWaveAt = -99;
 let waveCx = -1, waveCy = -1, waveIdle = 0;
+let waveDir = 0;
 let strokeDir = 0, strokeAt = -99;
 
 const WAVE_W = 96, WAVE_H = 72;
@@ -792,8 +795,8 @@ async function enableGesture() {
     gestureBtn.disabled = false;
     gestureBtn.textContent = '挥手已开启';
     gestureBtn.classList.add('on');
-    setStatus('挥手就转 · 左右挥一下');
-    hintEl.textContent = '左右挥手 → 照片环绕圈 · 上下挥 → 放大/缩小';
+    setStatus('挥手就转 · 左右挥一下（手在胸前位置）');
+    hintEl.textContent = '左右挥手 → 照片环绕圈 · 双指捏合 → 照片放大缩小';
   } catch (err) {
     gestureBtn.disabled = false;
     gestureBtn.textContent = '重试挥手';
@@ -811,9 +814,10 @@ async function enableGesture() {
 }
 gestureBtn.addEventListener('click', enableGesture);
 
-// 逐帧对比：找画面里"在动"的像素，算重心与横/纵向速度
-// 左右挥 → 照片环跟着手转（手停后靠惯性继续转）
-// 向上挥 → 正对镜头的照片放大一档，向下挥 → 缩小一档
+// 逐帧对比：只看画面下半部（避开头部），找"在动"的连通小块，算重心与横向速度
+// 只认左右挥手：挥出去算一次，手回到原位的那下不算，避免来回拽
+const ROI_TOP = 0.30; // 画面顶部 30% 不参与检测（头/肩膀通常在这块）
+
 function waveDetect(nowMs) {
   if (!gestureOn || video.readyState < 2) return;
   const dtp = Math.max(0.008, (nowMs - lastWaveT) / 1000);
@@ -823,57 +827,71 @@ function waveDetect(nowMs) {
   const data = waveCtx.getImageData(0, 0, WAVE_W, WAVE_H).data;
   const lum = new Float32Array(WAVE_W * WAVE_H);
   let sw = 0, sx = 0, sy = 0, moved = 0;
-  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    const l = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-    lum[p] = l;
-    const diff = Math.abs(l - prevLum[p]);
-    if (diff > 9) {
-      sw += diff;
-      sx += (p % WAVE_W) * diff;
-      sy += ((p / WAVE_W) | 0) * diff;
-      moved++;
+  let minX = WAVE_W, maxX = -1, minY = WAVE_H, maxY = -1;
+
+  const y0 = Math.floor(WAVE_H * ROI_TOP);
+  for (let y = y0; y < WAVE_H; y++) {
+    for (let x = 0; x < WAVE_W; x++) {
+      const p = y * WAVE_W + x, i = p * 4;
+      const l = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      lum[p] = l;
+      const diff = Math.abs(l - prevLum[p]);
+      if (diff > 9) {
+        sw += diff;
+        sx += x * diff;
+        sy += y * diff;
+        moved++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
     }
+  }
+  // 顶部区域不比较，但要同步亮度，避免下次误判
+  for (let p = 0; p < y0 * WAVE_W; p++) {
+    const i = p * 4;
+    lum[p] = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
   }
   prevLum = lum;
 
-  const area = moved / (WAVE_W * WAVE_H);
-  if (sw > 0 && area > 0.012) {
+  const area = moved / (WAVE_W * (WAVE_H - y0));
+  const bw = maxX >= 0 ? (maxX - minX + 1) / WAVE_W : 0;
+  const bh = maxY >= 0 ? (maxY - minY + 1) / WAVE_H : 0;
+
+  // 过滤掉"整块画面在动"（人往前倾、镜头晃）和噪声：
+  if (moved > 60 && area > 0.008 && area < 0.16 && bw > 0.03 && bw < 0.55 && bh < 0.62) {
     const cx = sx / sw / WAVE_W;
     const cy = sy / sw / WAVE_H;
-    if (waveCx >= 0) handleWaveMotion((cx - waveCx) / dtp, (cy - waveCy) / dtp, nowMs);
-    waveCx = waveCx < 0 ? cx : waveCx + (cx - waveCx) * 0.55;
-    waveCy = waveCy < 0 ? cy : waveCy + (cy - waveCy) * 0.55;
+    if (waveCx >= 0) handleWaveMotion((cx - waveCx) / dtp, nowMs);
+    waveCx = waveCx < 0 ? cx : waveCx + (cx - waveCx) * 0.5;
+    waveCy = waveCy < 0 ? cy : waveCy + (cy - waveCy) * 0.5;
     waveIdle = nowMs;
-  } else if (nowMs - waveIdle > 320) {
-    waveCx = -1; waveCy = -1;
+  } else if (nowMs - waveIdle > 300) {
+    waveCx = -1; waveCy = -1; waveDir = 0;
   }
 }
 
-function handleWaveMotion(vx, vy, nowMs) {
-  const nowS = nowMs / 1000;
-  const ax = Math.abs(vx), ay = Math.abs(vy);
+function handleWaveMotion(vx, nowMs) {
+  const ax = Math.abs(vx);
+  if (ax < 0.16) return;
+  const dir = vx > 0 ? 1 : -1;
 
-  // 横向占优：左右挥手转照片环。直接把手的速度映射成环速，跟手，不是一下一下地拨
-  if (ax > 0.14 && ax > ay * 1.2) {
-    const target = THREE.MathUtils.clamp(-vx * 2.2, -2.8, 2.8);
-    ringVel = ringVel * 0.7 + target * 0.3;
-    if (nowS - lastWaveAt > 0.3) {
-      lastWaveAt = nowS;
-      setStatus(`挥手 <b>${vx > 0 ? '→' : '←'}</b> · 照片环跟着转`);
-    }
-  } else if (ay > 0.14 && ay > ax * 1.2) {
-    // 纵向占优：往上放大、往下缩小（每次一档，避免连续抖动狂放大）
-    const dir = vy < 0 ? 1 : -1;
-    if (dir !== strokeDir || nowS - strokeAt > 0.5) {
-      strokeDir = dir;
-      strokeAt = nowS;
-      if (focusIdx < 0) setFocus(frontPhotoIndex());
-      if (focusIdx >= 0) {
-        photoZoom = THREE.MathUtils.clamp(photoZoom * (dir > 0 ? 1.55 : 0.65), 1.05, 3.6);
-        setStatus(dir > 0 ? '手势放大 ↑' : '手势缩小 ↓');
-        if (photoZoom <= 1.12 && dir < 0) setFocus(-1);
-      }
-    }
+  // 幅度过小（多半是轻微晃动/头部左右摆）直接忽略
+  if (ax < 0.2 && Math.abs(ringVel) < 0.25) return;
+
+  // 方向锁：挥出去之后，手回到原位那一下不算，一秒内不接受反向。
+  // 手停住超过 0.5 秒再反向挥，才算新的一次。
+  if (waveDir !== 0 && dir !== waveDir) {
+    if (nowMs - waveIdle < 500) return;
+  }
+  waveDir = dir;
+
+  const target = THREE.MathUtils.clamp(-vx * 2.4, -3.0, 3.0);
+  ringVel = ringVel * 0.72 + target * 0.28;
+  if (nowMs - lastWaveAt > 260) {
+    lastWaveAt = nowMs;
+    setStatus(`挥手 <b>${dir > 0 ? '→' : '←'}</b> · 照片环跟着转`);
   }
 }
 
@@ -995,7 +1013,7 @@ if (IS_MOBILE) {
     gestureBtn.textContent = '手势需 HTTPS';
     gestureBtn.title = '手机浏览器只允许 HTTPS 页面调用摄像头';
   }
-  hintEl.textContent = '单指拖动旋转 · 双指放大照片 · 左右挥手转环 · 上下挥手看大图';
+  hintEl.textContent = '单指拖动旋转 · 双指捏合缩放照片 · 左右挥手转照片环';
   setStatus('已载入 · 点右上角「＋ 添加照片」');
 } else {
   setStatus('已载入 · 加照片 / 开启手势');
