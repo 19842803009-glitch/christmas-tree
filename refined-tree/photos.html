@@ -433,7 +433,7 @@ const photoGlowTex = makePhotoGlow();
 
 // 把图片采样成发光粒子（暗像素丢弃，亮像素提亮）
 function buildPhotoPoints(bitmap) {
-  const maxW = IS_MOBILE ? 128 : 168;
+  const maxW = IS_MOBILE ? 200 : 300;
   const scale = Math.min(1, maxW / bitmap.width);
   const w = Math.max(24, Math.round(bitmap.width * scale));
   const h = Math.max(24, Math.round(bitmap.height * scale));
@@ -445,8 +445,8 @@ function buildPhotoPoints(bitmap) {
   ctx.drawImage(bitmap, 0, 0, w, h);
   const px = ctx.getImageData(0, 0, w, h).data;
 
-  const target = IS_MOBILE ? 3000 : 5800;
-  const step = Math.max(1, Math.round(Math.sqrt((w * h) / target)));
+  // 固定每 2 像素取一个点：比按点数抽样清晰得多，放大时不会糊成网格
+  const step = 2;
   const pw = 0.92;
   const ph = pw * (h / w);
 
@@ -472,7 +472,7 @@ function buildPhotoPoints(bitmap) {
     // 直接用原片像素色相，只按亮度给强度，避免所有通道都被拉满变白
     const k = 0.55 + t * 0.4;
     col.push(r * k, g * k, b * k);
-    siz.push(0.0042 + t * 0.0026 + Math.random() * 0.0010);
+    siz.push(0.0032 + t * 0.0022 + Math.random() * 0.0008);
     pha.push(Math.random() * 6.283);
   }
   // 平均色（用于照片背后的柔和光晕上色）
@@ -734,8 +734,10 @@ let lastCx = null;
 let lastCxT = 0;
 let lastWaveDir = 0;
 let lastWaveAt = -99;
+let waveCx = -1, waveCy = -1, waveIdle = 0;
+let strokeDir = 0, strokeAt = -99;
 
-const WAVE_W = 80, WAVE_H = 60;
+const WAVE_W = 96, WAVE_H = 72;
 const waveCanvas = document.createElement('canvas');
 waveCanvas.width = WAVE_W; waveCanvas.height = WAVE_H;
 const waveCtx = waveCanvas.getContext('2d', { willReadFrequently: true });
@@ -791,7 +793,7 @@ async function enableGesture() {
     gestureBtn.textContent = '挥手已开启';
     gestureBtn.classList.add('on');
     setStatus('挥手就转 · 左右挥一下');
-    hintEl.textContent = '左右挥手 → 照片环绕圈 · 双指捏合放大照片';
+    hintEl.textContent = '左右挥手 → 照片环绕圈 · 上下挥 → 放大/缩小';
   } catch (err) {
     gestureBtn.disabled = false;
     gestureBtn.textContent = '重试挥手';
@@ -809,51 +811,69 @@ async function enableGesture() {
 }
 gestureBtn.addEventListener('click', enableGesture);
 
-// 逐帧对比：找出"肤色且在动"的像素，算它们的重心横向速度 → 挥手强度
+// 逐帧对比：找画面里"在动"的像素，算重心与横/纵向速度
+// 左右挥 → 照片环跟着手转（手停后靠惯性继续转）
+// 向上挥 → 正对镜头的照片放大一档，向下挥 → 缩小一档
 function waveDetect(nowMs) {
   if (!gestureOn || video.readyState < 2) return;
-  const dtp = Math.max(0.016, (nowMs - lastWaveT) / 1000);
-  if (dtp < 0.05) return; // 约 20fps 上限
+  const dtp = Math.max(0.008, (nowMs - lastWaveT) / 1000);
   lastWaveT = nowMs;
 
   waveCtx.drawImage(video, 0, 0, WAVE_W, WAVE_H);
   const data = waveCtx.getImageData(0, 0, WAVE_W, WAVE_H).data;
-  let sw = 0, sx = 0;
   const lum = new Float32Array(WAVE_W * WAVE_H);
+  let sw = 0, sx = 0, sy = 0, moved = 0;
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    const r = data[i], g = data[i + 1], b = data[i + 2];
-    const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const l = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
     lum[p] = l;
-    const isSkin = r > 60 && g > 30 && b > 15 && r > g && r >= b && (r - g) > 8 && (r - b) > 12;
-    const moved = Math.abs(l - prevLum[p]) > 13;
-    if (isSkin && moved) {
-      const w = Math.abs(l - prevLum[p]);
-      sw += w; sx += (p % WAVE_W) * w;
+    const diff = Math.abs(l - prevLum[p]);
+    if (diff > 9) {
+      sw += diff;
+      sx += (p % WAVE_W) * diff;
+      sy += ((p / WAVE_W) | 0) * diff;
+      moved++;
     }
   }
   prevLum = lum;
 
-  if (sw > 700) {
-    const cx = sx / sw / WAVE_W; // 0..1
-    if (lastCx !== null) {
-      const vx = (cx - lastCx) / dtp;
-      if (Math.abs(vx) > 0.35) {
-        const dir = Math.sign(vx);
-        const nowS = nowMs / 1000;
-        // 只有"新的一次挥手"才加速：同方向，或者距上次挥手超过 0.45s。
-        // 这样手收回来那一下不会被当成反向挥手，环就不会被拽回去。
-        if (dir !== lastWaveDir || nowS - lastWaveAt > 0.45) {
-          ringVel = THREE.MathUtils.clamp(ringVel - dir * 0.95, -3.2, 3.2);
-          lastWaveDir = dir;
-          lastWaveAt = nowS;
-          setStatus(`挥手 <b>${vx > 0 ? '→' : '←'}</b> · 照片环持续旋转`);
-        }
+  const area = moved / (WAVE_W * WAVE_H);
+  if (sw > 0 && area > 0.012) {
+    const cx = sx / sw / WAVE_W;
+    const cy = sy / sw / WAVE_H;
+    if (waveCx >= 0) handleWaveMotion((cx - waveCx) / dtp, (cy - waveCy) / dtp, nowMs);
+    waveCx = waveCx < 0 ? cx : waveCx + (cx - waveCx) * 0.55;
+    waveCy = waveCy < 0 ? cy : waveCy + (cy - waveCy) * 0.55;
+    waveIdle = nowMs;
+  } else if (nowMs - waveIdle > 320) {
+    waveCx = -1; waveCy = -1;
+  }
+}
+
+function handleWaveMotion(vx, vy, nowMs) {
+  const nowS = nowMs / 1000;
+  const ax = Math.abs(vx), ay = Math.abs(vy);
+
+  // 横向占优：左右挥手转照片环。直接把手的速度映射成环速，跟手，不是一下一下地拨
+  if (ax > 0.14 && ax > ay * 1.2) {
+    const target = THREE.MathUtils.clamp(-vx * 2.2, -2.8, 2.8);
+    ringVel = ringVel * 0.7 + target * 0.3;
+    if (nowS - lastWaveAt > 0.3) {
+      lastWaveAt = nowS;
+      setStatus(`挥手 <b>${vx > 0 ? '→' : '←'}</b> · 照片环跟着转`);
+    }
+  } else if (ay > 0.14 && ay > ax * 1.2) {
+    // 纵向占优：往上放大、往下缩小（每次一档，避免连续抖动狂放大）
+    const dir = vy < 0 ? 1 : -1;
+    if (dir !== strokeDir || nowS - strokeAt > 0.5) {
+      strokeDir = dir;
+      strokeAt = nowS;
+      if (focusIdx < 0) setFocus(frontPhotoIndex());
+      if (focusIdx >= 0) {
+        photoZoom = THREE.MathUtils.clamp(photoZoom * (dir > 0 ? 1.55 : 0.65), 1.05, 3.6);
+        setStatus(dir > 0 ? '手势放大 ↑' : '手势缩小 ↓');
+        if (photoZoom <= 1.12 && dir < 0) setFocus(-1);
       }
     }
-    lastCx = cx;
-    lastCxT = nowMs;
-  } else if (nowMs - lastCxT > 500) {
-    lastCx = null; // 手离开画面后重置，避免下一挥手被算成瞬移
   }
 }
 
@@ -975,7 +995,7 @@ if (IS_MOBILE) {
     gestureBtn.textContent = '手势需 HTTPS';
     gestureBtn.title = '手机浏览器只允许 HTTPS 页面调用摄像头';
   }
-  hintEl.textContent = '单指拖动旋转 · 双指放大照片 · 挥手转照片环';
+  hintEl.textContent = '单指拖动旋转 · 双指放大照片 · 左右挥手转环 · 上下挥手看大图';
   setStatus('已载入 · 点右上角「＋ 添加照片」');
 } else {
   setStatus('已载入 · 加照片 / 开启手势');
