@@ -378,8 +378,8 @@ const photoMat = new THREE.ShaderMaterial({
   uniforms: photoUniforms,
   transparent: true,
   depthWrite: false,
-  depthTest: false,
-  blending: THREE.AdditiveBlending,
+  depthTest: true,
+  blending: THREE.NormalBlending,
   vertexShader: /* glsl */`
     attribute float aSize;
     attribute vec3 aColor;
@@ -409,8 +409,8 @@ const photoMat = new THREE.ShaderMaterial({
       if (d > 0.5) discard;
       float core = smoothstep(0.5, 0.22, d);
       float halo = pow(smoothstep(0.5, 0.0, d), 2.0);
-      float a = (core * 0.9 + halo * 0.28) * vTwinkle;
-      gl_FragColor = vec4(vColor * (0.8 + 0.7 * core) * vTwinkle, a);
+      float a = (core * 0.95 + halo * 0.24) * vTwinkle;
+      gl_FragColor = vec4(vColor * (0.85 + 0.35 * core) * vTwinkle, a);
     }
   `,
 });
@@ -464,23 +464,30 @@ function buildPhotoPoints(bitmap) {
     }
   }
   for (const [x, y, r, g, b, lum] of samples) {
-    if (lum < maxLum * 0.3) continue;
+    if (lum < maxLum * 0.07) continue;
     const jx = (x + (Math.random() - 0.5) * step) / w;
     const jy = (y + (Math.random() - 0.5) * step) / h;
     pos.push((jx - 0.5) * pw, (0.5 - jy) * ph, (Math.random() - 0.5) * 0.012);
-    const mx = Math.max(r, g, b, 0.02);
-    const t = Math.pow(lum / maxLum, 0.8);
-    const glowAmt = 0.42 + t * 0.82;
-    col.push((r / mx) * glowAmt, (g / mx) * glowAmt, (b / mx) * glowAmt);
-    siz.push(0.0046 + t * 0.0030 + Math.random() * 0.0012);
+    const t = Math.pow(lum / maxLum, 0.75);
+    // 直接用原片像素色相，只按亮度给强度，避免所有通道都被拉满变白
+    const k = 0.55 + t * 0.4;
+    col.push(r * k, g * k, b * k);
+    siz.push(0.0042 + t * 0.0026 + Math.random() * 0.0010);
     pha.push(Math.random() * 6.283);
   }
+  // 平均色（用于照片背后的柔和光晕上色）
+  let ar = 0, ag = 0, ab = 0, an = 0;
+  for (const [, , r, g, b, lum] of samples) {
+    if (lum < maxLum * 0.07) continue;
+    ar += r; ag += g; ab += b; an++;
+  }
+  const avg = an ? [ar / an, ag / an, ab / an] : [1, 0.8, 0.9];
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
   geo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(col), 3));
   geo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(siz), 1));
   geo.setAttribute('aPhase', new THREE.BufferAttribute(new Float32Array(pha), 1));
-  return geo;
+  return { geo, avg };
 }
 
 function layoutPhotos() {
@@ -517,12 +524,18 @@ function setFocus(i) {
 }
 
 function pushPhotoBitmap(bmp) {
-  const geoP = buildPhotoPoints(bmp);
+  const { geo: geoP, avg } = buildPhotoPoints(bmp);
   const pts = new THREE.Points(geoP, photoMat);
   pts.frustumCulled = false;
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: photoGlowTex, color: 0xffd8ea, transparent: true,
-    blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, opacity: 0.16,
+    map: photoGlowTex,
+    color: new THREE.Color(
+      Math.min(1, avg[0] * 1.15 + 0.08),
+      Math.min(1, avg[1] * 1.15 + 0.05),
+      Math.min(1, avg[2] * 1.15 + 0.08),
+    ),
+    transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, opacity: 0.1,
   }));
   const planeW = 0.92;
   const planeH = planeW * (bmp.height / bmp.width);
@@ -613,6 +626,7 @@ canvas.style.touchAction = 'none';
 const pointers = new Map();
 let pinchStart = 0;
 let pinching = false;
+let tapStart = 0, tapX = 0, tapY = 0, tapMoved = 0, lastPinchEnd = -9999;
 
 function pinchDistance() {
   const p = [...pointers.values()];
@@ -626,6 +640,7 @@ canvas.addEventListener('pointerdown', (e) => {
   if (pointers.size === 1) {
     state.dragging = true;
     state.lastX = e.clientX; state.lastY = e.clientY;
+    tapStart = performance.now(); tapX = e.clientX; tapY = e.clientY; tapMoved = 0;
   } else if (pointers.size === 2) {
     state.dragging = false;
     pinching = true;
@@ -641,16 +656,12 @@ canvas.addEventListener('pointermove', (e) => {
     const d = pinchDistance();
     if (pinchStart > 0 && d > 0) {
       const ratio = d / pinchStart;
-      if (ratio > 1.22) {
-        if (focusIdx < 0) setFocus(frontPhotoIndex());
-        pinchStart = d;
-      } else if (ratio < 0.82) {
-        if (focusIdx >= 0) setFocus(-1);
-        pinchStart = d;
-      }
+      if (ratio > 1.035 && focusIdx < 0) setFocus(frontPhotoIndex());
       if (focusIdx >= 0) {
-        photoZoom = THREE.MathUtils.clamp(photoZoom * Math.pow(ratio, 1.6), 1.2, 3.4);
+        photoZoom = THREE.MathUtils.clamp(photoZoom * Math.pow(ratio, 2.0), 1.05, 3.6);
+        if (ratio < 0.92 && photoZoom < 1.15) setFocus(-1);
       }
+      pinchStart = d; // 连续缩放：每次都拿当前距离当基准
     }
     return;
   }
@@ -659,6 +670,7 @@ canvas.addEventListener('pointermove', (e) => {
   const dx = e.clientX - state.lastX;
   const dy = e.clientY - state.lastY;
   state.lastX = e.clientX; state.lastY = e.clientY;
+  tapMoved += Math.abs(dx) + Math.abs(dy);
   state.velY += dx * 0.0045;
   state.camY = THREE.MathUtils.clamp(state.camY + dy * 0.004, -0.4, 2.8);
 });
@@ -666,8 +678,18 @@ canvas.addEventListener('pointermove', (e) => {
 function endPointer(e) {
   pointers.delete(e.pointerId);
   try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
-  if (pointers.size < 2) pinching = false;
-  if (pointers.size === 0) state.dragging = false;
+  if (pointers.size < 2) {
+    if (pinching) lastPinchEnd = performance.now();
+    pinching = false;
+  }
+  if (pointers.size === 0) {
+    state.dragging = false;
+    // 轻点（不是拖动）→ 把正对镜头的照片拉到跟前 / 再点收起
+    const quick = performance.now() - tapStart < 360 && tapMoved < 12;
+    if (quick && e.pointerType === 'touch' && performance.now() - lastPinchEnd > 400) {
+      setFocus(focusIdx >= 0 ? -1 : frontPhotoIndex());
+    }
+  }
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
@@ -679,8 +701,11 @@ canvas.addEventListener('dblclick', () => {
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
+  // 触控板"双指捏合"在浏览器里是带 ctrlKey 的 wheel 事件，按放大照片处理
+  if (e.ctrlKey && focusIdx < 0) setFocus(frontPhotoIndex());
   if (focusIdx >= 0) {
-    photoZoom = THREE.MathUtils.clamp(photoZoom - e.deltaY * 0.0016, 1.2, 3.4);
+    photoZoom = THREE.MathUtils.clamp(photoZoom - e.deltaY * 0.0022, 1.05, 3.6);
+    if (photoZoom < 1.1 && !e.ctrlKey) setFocus(-1);
   } else {
     state.dist = THREE.MathUtils.clamp(state.dist + e.deltaY * 0.0035, 4.2, 12);
   }
@@ -707,6 +732,8 @@ let handSpin = 0;
 let lastWaveT = 0;
 let lastCx = null;
 let lastCxT = 0;
+let lastWaveDir = 0;
+let lastWaveAt = -99;
 
 const WAVE_W = 80, WAVE_H = 60;
 const waveCanvas = document.createElement('canvas');
@@ -806,13 +833,21 @@ function waveDetect(nowMs) {
   }
   prevLum = lum;
 
-  if (sw > 900) {
+  if (sw > 700) {
     const cx = sx / sw / WAVE_W; // 0..1
     if (lastCx !== null) {
       const vx = (cx - lastCx) / dtp;
-      if (Math.abs(vx) > 0.42) {
-        ringVel += -vx * 0.42;
-        setStatus(`挥手 <b>${vx > 0 ? '→' : '←'}</b> · 照片环加速`);
+      if (Math.abs(vx) > 0.35) {
+        const dir = Math.sign(vx);
+        const nowS = nowMs / 1000;
+        // 只有"新的一次挥手"才加速：同方向，或者距上次挥手超过 0.45s。
+        // 这样手收回来那一下不会被当成反向挥手，环就不会被拽回去。
+        if (dir !== lastWaveDir || nowS - lastWaveAt > 0.45) {
+          ringVel = THREE.MathUtils.clamp(ringVel - dir * 0.95, -3.2, 3.2);
+          lastWaveDir = dir;
+          lastWaveAt = nowS;
+          setStatus(`挥手 <b>${vx > 0 ? '→' : '←'}</b> · 照片环持续旋转`);
+        }
       }
     }
     lastCx = cx;
@@ -887,14 +922,14 @@ function animate() {
 
   // ===== 照片环 =====
   ringRot += (0.035 + ringVel) * dt;
-  ringVel *= 0.94;
+  ringVel *= 0.985; // 挥手给的劲慢慢衰减，能持续转好几秒，不是拨一下就回弹
   photoRing.rotation.y = ringRot;
   photoUniforms.uTime.value = t;
-  if (focusIdx < 0) photoZoom = 1.8;
+  if (focusIdx < 0) photoZoom = 1.25;
 
   const focusedItem = focusIdx >= 0 ? photoItems[focusIdx] : null;
   _v1.set(0, 0, -1).applyQuaternion(camera.quaternion);
-  _v2.copy(camera.position).addScaledVector(_v1, 2.15);
+  _v2.copy(camera.position).addScaledVector(_v1, IS_MOBILE ? 3.0 : 3.4);
   for (const it of photoItems) {
     const g = it.group;
     if (focusedItem && g === focusedItem.group) {
